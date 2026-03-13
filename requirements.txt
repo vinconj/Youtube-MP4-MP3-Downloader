@@ -1,0 +1,10 @@
+# Core dependencies
+yt-dlp>=2023.10.13
+Pillow>=10.0.0
+requests>=2.31.0
+
+# Note: FFmpeg is required for audio extraction and video merging
+# Install FFmpeg separately:
+# - Windows: Download from https://ffmpeg.org/download.html
+# - macOS: brew install ffmpeg
+# - Linux: sudo apt-get install ffmpeg
