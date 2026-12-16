@@ -2,6 +2,7 @@
 yt-dlp>=2023.10.13
 Pillow>=10.0.0
 requests>=2.31.0
+customtkinter
 
 # Note: FFmpeg is required for audio extraction and video merging
 # Install FFmpeg separately:
