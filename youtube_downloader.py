@@ -1,922 +1,1263 @@
-import yt_dlp
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
-import threading
 import os
+import queue
+import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
-import shutil
-import requests
-from PIL import Image, ImageTk
+import tkinter as tk
 from io import BytesIO
-import json
+from tkinter import filedialog, messagebox
+from urllib.parse import urlparse
 
-DOWNLOAD_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
-format_map = {}
-is_downloading = False
-download_paused = False
-current_download_info = {}
-current_thumbnail_url = ""
-thumbnail_image = None
-playlist_videos = []  # List to store playlist videos info
-selected_videos = []  # List of indices to download
-download_queue = []   # Queue of videos to download
-current_video_index = 0
+import customtkinter as ctk
+import requests
+import yt_dlp
+from PIL import Image
 
-# ---------------- UTILITIES ----------------
-def ensure_dir():
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+# ------------------------------ constants --------------------------------------
+YOUTUBE_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+MAX_HEIGHT = 2160
 
-def get_ffmpeg_path():
-    """Return ffmpeg path if available, else None."""
-    ffmpeg_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
-    return shutil.which(ffmpeg_name)
+BG = "#0f0f14"
+CARD = "#1a1b23"
+CARD_ALT = "#22232d"
+ACCENT = "#ff3b5c"
+ACCENT_H = "#ff5c77"
+TEXT = "#f2f2f5"
+MUTED = "#8a8b96"
+SUCCESS = "#2ecc71"
+WARN = "#f39c12"
+DANGER = "#e74c3c"
+BLUE = "#3498db"
+BORDER = "#2e303c"
 
-def open_download_folder():
-    try:
-        if os.path.exists(DOWNLOAD_DIR):
-            if sys.platform == "darwin":
-                subprocess.run(["open", DOWNLOAD_DIR], check=False)
-            elif sys.platform == "win32":
-                subprocess.run(["explorer", DOWNLOAD_DIR], check=False)
-            else:
-                subprocess.run(["xdg-open", DOWNLOAD_DIR], check=False)
-        else:
-            messagebox.showinfo("Info", "Download folder doesn't exist yet.")
-    except Exception as e:
-        print(f"Error opening folder: {e}")
+STATUS_COLORS = {
+    "red": DANGER,
+    "green": SUCCESS,
+    "blue": BLUE,
+    "orange": WARN,
+    "black": MUTED,
+}
 
-def format_size(bytes_):
-    if not bytes_:
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+# -------------------------------------------- helpers ----------------------------------------------
+def format_size(num_bytes):
+    if not num_bytes:
         return "Unknown"
     try:
-        bytes_ = float(bytes_)
-        for unit in ("B", "KB", "MB", "GB"):
-            if bytes_ < 1024:
-                return f"{bytes_:.2f} {unit}"
-            bytes_ /= 1024
-        return f"{bytes_:.2f} TB"
-    except:
+        value = float(num_bytes)
+    except (TypeError, ValueError):
         return "Unknown"
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024:
+            return f"{value:.2f} {unit}"
+        value /= 1024
+    return f"{value:.2f} TB"
+
 
 def format_time(seconds):
     if not seconds:
         return "Unknown"
     try:
         seconds = int(seconds)
-        h = seconds // 3600
-        m = (seconds % 3600) // 60
-        s = seconds % 60
-        if h > 0:
-            return f"{h}:{m:02d}:{s:02d}"
-        return f"{m}:{s:02d}"
-    except:
+    except (TypeError, ValueError):
         return "Unknown"
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
 
-def update_status(text, color="black"):
+
+def looks_like_youtube(url):
+    """True if the URL's host is YouTube or a subdomain of it."""
     try:
-        status_label.config(text=text, fg=color)
-        root.update_idletasks()
-    except:
-        pass
+        candidate = url if "://" in url else "https://" + url
+        host = (urlparse(candidate).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == h or host.endswith("." + h) for h in YOUTUBE_HOSTS)
 
-def update_progress_with_label(percent, speed="", eta="", downloaded="", total=""):
-    try:
-        progress_bar["value"] = percent
-        progress_percent.config(text=f"{percent:.1f}%")
-        details = []
-        if downloaded and total:
-            details.append(f"{downloaded} / {total}")
-        if speed:
-            details.append(f"Speed: {speed}")
-        if eta:
-            details.append(f"ETA: {eta}")
-        progress_details.config(text=" | ".join(details))
-        root.update_idletasks()
-    except:
-        pass
 
-def update_download_info(title="", size="", current_video="", total_videos=""):
-    try:
-        if title:
-            download_title.config(text=f"Downloading: {title[:60]}{'...' if len(title) > 60 else ''}")
-        if size:
-            total_size_label.config(text=f"Total size: {size}")
-        if current_video and total_videos:
-            video_progress.config(text=f"Video {current_video} of {total_videos}")
-    except:
-        pass
+def clean_error(message):
+    """yt-dlp errors can contain terminal colour codes. Strip them."""
+    return ANSI_RE.sub("", str(message)).strip()
 
-def clear_download_info():
-    try:
-        download_title.config(text="")
-        total_size_label.config(text="")
-        progress_details.config(text="")
-        progress_bar["value"] = 0
-        progress_percent.config(text="0%")
-        video_progress.config(text="")
-    except:
-        pass
 
-# ---------------- THUMBNAIL HANDLING ----------------
-def load_thumbnail(url):
-    """Load thumbnail from URL and display it"""
-    global thumbnail_image, current_thumbnail_url
-    
-    if not url or url == current_thumbnail_url:
+def get_ffmpeg_path():
+    return shutil.which("ffmpeg")
+
+
+def open_folder(path):
+    if not os.path.isdir(path):
+        messagebox.showinfo("Folder missing", "The download folder doesn't exist yet.")
         return
-    
     try:
-        # Clear current thumbnail
-        thumbnail_label.config(image="", text="Loading thumbnail...")
-        
-        # Download thumbnail
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        
-        # Open and resize image
-        img = Image.open(BytesIO(response.content))
-        
-        # Resize to fit the thumbnail frame
-        max_width = 320
-        max_height = 180
-        
-        # Calculate new size maintaining aspect ratio
-        width, height = img.size
-        ratio = min(max_width/width, max_height/height)
-        new_size = (int(width * ratio), int(height * ratio))
-        
-        img = img.resize(new_size, Image.Resampling.LANCZOS)
-        
-        # Convert to PhotoImage
-        thumbnail_image = ImageTk.PhotoImage(img)
-        
-        # Update label
-        thumbnail_label.config(image=thumbnail_image, text="")
-        thumbnail_label.image = thumbnail_image
-        
-        current_thumbnail_url = url
-        
-    except Exception as e:
-        print(f"Error loading thumbnail: {e}")
-        thumbnail_label.config(image="", text="No thumbnail available")
-
-def clear_thumbnail():
-    """Clear the thumbnail display"""
-    global thumbnail_image, current_thumbnail_url
-    thumbnail_image = None
-    current_thumbnail_url = ""
-    thumbnail_label.config(image="", text="Thumbnail will appear here")
-
-# ---------------- FETCH INFO ----------------
-def fetch_info_thread():
-    url = url_entry.get().strip()
-    if not url:
-        update_status("❌ Please enter a URL", "red")
-        return
-    
-    if "youtube.com" not in url and "youtu.be" not in url:
-        update_status("❌ Please enter a valid YouTube URL", "red")
-        return
-    
-    fetch_button.config(state="disabled")
-    update_status("🔍 Fetching video info...", "blue")
-    clear_download_info()
-    clear_thumbnail()
-    
-    # Clear playlist selection window if it exists
-    if hasattr(root, 'playlist_window') and root.playlist_window:
-        try:
-            root.playlist_window.destroy()
-        except:
-            pass
-    
-    threading.Thread(target=fetch_info, daemon=True).start()
-
-def fetch_info():
-    global playlist_videos, selected_videos
-    
-    url = url_entry.get().strip()
-    ydl_opts = {
-        "quiet": True,
-        "skip_download": True,
-        "no_warnings": True,
-        "extract_flat": False,
-    }
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-        
-        if not info:
-            raise Exception("No information retrieved")
-        
-        is_playlist = 'entries' in info
-        entries = info.get('entries', [])
-        
-        if is_playlist and entries:
-            # Store playlist videos
-            playlist_videos = []
-            for i, entry in enumerate(entries):
-                if entry:  # Some entries might be None
-                    playlist_videos.append({
-                        'index': i + 1,
-                        'title': entry.get('title', f'Video {i+1}'),
-                        'duration': entry.get('duration', 0),
-                        'url': entry.get('webpage_url', ''),
-                        'thumbnail': entry.get('thumbnail', '')
-                    })
-            
-            # Show playlist selection dialog
-            root.after(0, show_playlist_selection, info)
-            
+        if sys.platform == "win32":
+            os.startfile(path)  # noqa: S606
+        elif sys.platform == "darwin":
+            subprocess.run(["open", path], check=False)
         else:
-            # Single video handling
-            if entries:
-                info = entries[0]
-            
-            formats = {}
-            best_quality = None
-            best_height = 0
-            
-            for f in info.get("formats", []):
-                if f.get("vcodec") != "none" and f.get("height"):
-                    height = f.get("height", 0)
-                    if height <= 2160:
-                        res = f"{height}p"
-                        size = f.get("filesize") or f.get("filesize_approx") or 0
-                        format_note = f.get("format_note", "")
-                        if format_note:
-                            res = f"{height}p ({format_note})"
-                        formats[res] = (f["format_id"], size)
-                        if height > best_height:
-                            best_height = height
-                            best_quality = res
-            
-            if not formats:
-                update_status("❌ No video formats found", "red")
-                fetch_button.config(state="normal")
-                return
-            
-            format_map.clear()
-            for res, data in formats.items():
-                format_map[res] = data
-            
-            def get_height(res):
-                try:
-                    return int(res.split('p')[0])
-                except:
-                    return 0
-            
-            sorted_res = sorted(format_map.keys(), key=get_height, reverse=True)
-            
-            def update_ui():
-                # Update quality combobox
-                res_menu["values"] = sorted_res
-                if best_quality and best_quality in sorted_res:
-                    res_menu.current(sorted_res.index(best_quality))
-                    update_size_label()
-                
-                # Update video info
-                title = info.get('title', 'Unknown Title')
-                title_label.config(text=f"Title: {title[:80]}{'...' if len(title) > 80 else ''}")
-                duration = info.get('duration', 0)
-                duration_label.config(text=f"Duration: {format_time(duration)}")
-                
-                # Load thumbnail
-                thumbnail_url = info.get('thumbnail', '')
-                if thumbnail_url:
-                    threading.Thread(target=load_thumbnail, args=(thumbnail_url,), daemon=True).start()
-                
-                # Enable format selection
-                format_type_menu.config(state="readonly")
-                if format_var.get() == "MP3":
-                    format_var.set("MP4")
-                    res_menu.config(state="readonly")
-                else:
-                    res_menu.config(state="readonly")
-                
-                update_status("✅ Ready to download", "green")
-                fetch_button.config(state="normal")
-            
-            root.after(0, update_ui)
-        
-    except Exception as e:
-        error_msg = str(e)
-        root.after(0, lambda: messagebox.showerror("Error", f"Failed to fetch info:\n{error_msg}"))
-        update_status("❌ Failed to fetch info", "red")
-        fetch_button.config(state="normal")
+            subprocess.run(["xdg-open", path], check=False)
+    except OSError as exc:
+        messagebox.showerror("Error", f"Could not open the folder:\n{exc}")
 
-def show_playlist_selection(info):
-    """Show playlist selection window"""
-    global playlist_videos, selected_videos
-    
-    playlist_window = tk.Toplevel(root)
-    playlist_window.title("Select Videos to Download")
-    playlist_window.geometry("700x500")
-    playlist_window.transient(root)
-    playlist_window.grab_set()
-    
-    # Store reference
-    root.playlist_window = playlist_window
-    
-    # Playlist info
-    info_frame = ttk.Frame(playlist_window, padding="10")
-    info_frame.pack(fill=tk.X)
-    
-    playlist_title = info.get('title', 'Unknown Playlist')
-    ttk.Label(info_frame, text=f"Playlist: {playlist_title}", font=("Arial", 12, "bold")).pack(anchor=tk.W)
-    ttk.Label(info_frame, text=f"Total videos: {len(playlist_videos)}", font=("Arial", 10)).pack(anchor=tk.W)
-    
-    # Selection controls
-    control_frame = ttk.Frame(playlist_window, padding="10")
-    control_frame.pack(fill=tk.X)
-    
-    ttk.Button(control_frame, text="Select All", 
-               command=lambda: select_all_videos(video_listbox)).pack(side=tk.LEFT, padx=5)
-    ttk.Button(control_frame, text="Deselect All", 
-               command=lambda: deselect_all_videos(video_listbox)).pack(side=tk.LEFT, padx=5)
-    
-    # Video list with checkboxes
-    list_frame = ttk.Frame(playlist_window, padding="10")
-    list_frame.pack(fill=tk.BOTH, expand=True)
-    
-    # Create scrollbar
-    scrollbar = ttk.Scrollbar(list_frame)
-    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-    
-    # Create listbox with checkboxes
-    video_listbox = tk.Listbox(list_frame, selectmode=tk.MULTIPLE, 
-                               yscrollcommand=scrollbar.set,
-                               font=("Arial", 10),
-                               height=20)
-    video_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-    
-    scrollbar.config(command=video_listbox.yview)
-    
-    # Populate listbox
-    for i, video in enumerate(playlist_videos):
-        duration_str = format_time(video['duration'])
-        display_text = f"{i+1}. {video['title'][:70]} [{duration_str}]"
-        video_listbox.insert(tk.END, display_text)
-    
-    # Select all by default
-    video_listbox.selection_set(0, tk.END)
-    
-    # Bottom buttons
-    button_frame = ttk.Frame(playlist_window, padding="10")
-    button_frame.pack(fill=tk.X)
-    
-    def confirm_selection():
-        """Confirm selected videos and show info for first video"""
-        selected_indices = video_listbox.curselection()
-        if not selected_indices:
-            messagebox.showwarning("No Selection", "Please select at least one video to download.")
-            return
-        
-        global selected_videos
-        selected_videos = list(selected_indices)
-        
-        # Show info for the first selected video
-        first_video = playlist_videos[selected_indices[0]]
-        
-        # Update main window with playlist info
-        title_label.config(text=f"Playlist: {playlist_title[:70]}... | {len(selected_indices)} videos selected")
-        duration_label.config(text=f"Total videos: {len(playlist_videos)} | Selected: {len(selected_indices)}")
-        
-        # Load thumbnail of first selected video
-        if first_video.get('thumbnail'):
-            threading.Thread(target=load_thumbnail, args=(first_video['thumbnail'],), daemon=True).start()
-        
-        # Get formats from first video
-        fetch_formats_for_selection(first_video['url'])
-        
-        playlist_window.destroy()
-        update_status(f"✅ {len(selected_indices)} videos selected", "green")
-    
-    ttk.Button(button_frame, text="Cancel", 
-               command=playlist_window.destroy).pack(side=tk.RIGHT, padx=5)
-    ttk.Button(button_frame, text="Confirm Selection", 
-               command=confirm_selection).pack(side=tk.RIGHT, padx=5)
 
-def select_all_videos(listbox):
-    listbox.selection_set(0, tk.END)
+# ------------------------------------- Downloader -----------------------------------------
+class Downloader:
+    """Everything that talks to yt-dlp. No GUI code in here.
 
-def deselect_all_videos(listbox):
-    listbox.selection_clear(0, tk.END)
+    Pause and cancel work by checking two events inside yt-dlp's progress
+    hook, so they take effect within a chunk or two instead of only between
+    videos. A long pause can still let the server drop the connection, in
+    which case yt-dlp's retry logic picks the download back up.
+    """
 
-def fetch_formats_for_selection(video_url):
-    """Fetch formats for the first selected video to show quality options"""
-    ydl_opts = {
-        "quiet": True,
-        "skip_download": True,
-        "no_warnings": True,
-    }
-    
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(video_url, download=False)
-        
-        formats = {}
-        best_quality = None
-        best_height = 0
-        
-        for f in info.get("formats", []):
-            if f.get("vcodec") != "none" and f.get("height"):
-                height = f.get("height", 0)
-                if height <= 2160:
-                    res = f"{height}p"
-                    size = f.get("filesize") or f.get("filesize_approx") or 0
-                    format_note = f.get("format_note", "")
-                    if format_note:
-                        res = f"{height}p ({format_note})"
-                    formats[res] = (f["format_id"], size)
-                    if height > best_height:
-                        best_height = height
-                        best_quality = res
-        
-        if formats:
-            format_map.clear()
-            for res, data in formats.items():
-                format_map[res] = data
-            
-            def get_height(res):
-                try:
-                    return int(res.split('p')[0])
-                except:
-                    return 0
-            
-            sorted_res = sorted(format_map.keys(), key=get_height, reverse=True)
-            
-            def update_ui():
-                res_menu["values"] = sorted_res
-                if best_quality and best_quality in sorted_res:
-                    res_menu.current(sorted_res.index(best_quality))
-                    update_size_label()
-                
-                # Enable format selection
-                format_type_menu.config(state="readonly")
-                if format_var.get() == "MP3":
-                    format_var.set("MP4")
-                    res_menu.config(state="readonly")
-                else:
-                    res_menu.config(state="readonly")
-                
-                fetch_button.config(state="normal")
-            
-            root.after(0, update_ui)
-            
-    except Exception as e:
-        print(f"Error fetching formats: {e}")
-        root.after(0, lambda: messagebox.showerror("Error", "Failed to fetch video formats"))
-        fetch_button.config(state="normal")
+    EMIT_INTERVAL = 0.1  # seconds between progress callbacks
 
-def update_size_label():
-    """Update size label based on selected format and quality"""
-    try:
-        selected_format = format_var.get()
-        
-        if selected_format == "MP3":
-            size_label.config(text="Estimated size: 3-10 MB per video (audio)")
-        else:
-            res = res_var.get()
-            if res and res in format_map:
-                size = format_size(format_map[res][1])
-                size_label.config(text=f"Estimated size per video: {size}")
-            else:
-                size_label.config(text="Estimated size per video: —")
-    except:
-        pass
+    def __init__(self):
+        self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()
+        self._on_progress = None
+        self._on_stage = None
+        self._last_emit = 0.0
 
-def on_format_change(*args):
-    """Handle format selection change"""
-    selected_format = format_var.get()
-    
-    if selected_format == "MP3":
-        res_menu.config(state="disabled")
-        res_var.set("")
-        size_label.config(text="Estimated size: 3-10 MB per video (audio)")
-    else:
-        res_menu.config(state="readonly")
-        if not res_var.get() and res_menu['values']:
-            res_menu.current(0)
-        update_size_label()
+    def reset(self):
+        self.cancel_event.clear()
+        self.pause_event.clear()
 
-# ---------------- DOWNLOAD ----------------
-def toggle_pause():
-    """Toggle pause/resume download"""
-    global download_paused
-    download_paused = not download_paused
-    if download_paused:
-        pause_button.config(text="▶ Resume")
-        update_status("⏸ Download paused", "orange")
-    else:
-        pause_button.config(text="⏸ Pause")
-        update_status("▶ Download resumed", "green")
-
-def start_download():
-    global is_downloading, current_download_info, download_queue, current_video_index, download_paused
-    
-    if is_downloading:
-        messagebox.showwarning("Already Downloading", "Please wait for the current download to complete.")
-        return
-    
-    # Check if it's a playlist download with selection
-    if selected_videos:
-        # Prepare download queue
-        download_queue = [playlist_videos[i] for i in selected_videos]
-        current_video_index = 0
-        
-        # Ask for confirmation
-        if not messagebox.askyesno("Confirm Playlist Download", 
-                                  f"This will download {len(download_queue)} selected videos.\n"
-                                  f"This may take a long time and use significant storage.\n\n"
-                                  f"Continue?"):
-            return
-    else:
-        # Single video download
-        download_queue = [{'title': title_label.cget('text').replace('Title: ', '')}]
-        current_video_index = 0
-    
-    # Get selected format
-    selected_format = format_var.get()
-    
-    if selected_format == "MP4":
-        # Check ffmpeg for MP4 downloads
-        ffmpeg_path = get_ffmpeg_path()
-        if not ffmpeg_path:
-            messagebox.showerror(
-                "FFmpeg Missing",
-                "⚠ ffmpeg is required to merge audio and video streams.\n\n"
-                "macOS: Install via Homebrew → brew install ffmpeg\n"
-                "Windows: Download ffmpeg.exe and add to PATH\n\n"
-                "The download cannot proceed until ffmpeg is available."
-            )
-            update_status("❌ FFmpeg not found", "red")
-            return
-        yt_dlp.utils.DEFAULT_FFMPEG_LOCATION = ffmpeg_path
-        
-        # Check resolution selection for MP4
-        res = res_var.get()
-        if not res or res not in format_map:
-            messagebox.showwarning("Missing selection", "Please select a resolution first")
-            return
-        quality = res
-        format_id = format_map[res][0]
-        estimated_size = format_size(format_map[res][1])
-    else:
-        # MP3 download
-        quality = "MP3"
-        format_id = "bestaudio"
-        estimated_size = "3-10 MB per video"
-    
-    url = url_entry.get().strip()
-    if not url and not selected_videos:
-        messagebox.showwarning("Missing URL", "Please enter a YouTube URL")
-        return
-    
-    if not messagebox.askyesno("Confirm Download", 
-                              f"Download as {selected_format}?\nEstimated size: {estimated_size}"):
-        return
-    
-    is_downloading = True
-    download_paused = False
-    current_download_info = {
-        'start_time': time.time(),
-        'format': selected_format,
-        'quality': quality,
-        'format_id': format_id,
-        'total_videos': len(download_queue)
-    }
-    
-    download_button.config(state="disabled")
-    fetch_button.config(state="disabled")
-    pause_button.config(state="normal")
-    
-    clear_download_info()
-    download_title.config(text=f"Preparing {selected_format.lower()} download...")
-    update_status(f"⏳ Starting {selected_format} download...", "blue")
-    
-    # Start downloading first video
-    threading.Thread(
-        target=download_media_queue,
-        daemon=True
-    ).start()
-
-def download_media_queue():
-    """Download videos from queue one by one"""
-    global is_downloading, download_paused, current_video_index
-    
-    for idx, video in enumerate(download_queue):
-        current_video_index = idx + 1
-        
-        # Check if paused
-        while download_paused:
-            time.sleep(1)
-            if not is_downloading:  # Check if download was cancelled
-                return
-        
-        video_url = video.get('url', url_entry.get().strip())
-        video_title = video.get('title', f'Video {idx+1}')
-        
-        root.after(0, lambda: update_download_info(
-            title=video_title,
-            size=f"{current_download_info.get('quality', 'MP4')}",
-            current_video=str(current_video_index),
-            total_videos=str(current_download_info['total_videos'])
-        ))
-        
-        root.after(0, lambda: update_status(f"⏳ Downloading video {current_video_index} of {current_download_info['total_videos']}...", "blue"))
-        
-        # Download current video
-        success = download_single_video(video_url, current_download_info['format_id'], 
-                                       current_download_info['quality'], 
-                                       current_download_info['format'])
-        
-        if not success:
-            # Ask if user wants to continue with remaining videos
-            def ask_continue():
-                if messagebox.askyesno("Download Error", 
-                                      f"Failed to download video {current_video_index}. Continue with remaining videos?"):
-                    continue_download = True
-                else:
-                    continue_download = False
-                    global is_downloading
-                    is_downloading = False
-            
-            continue_download = False
-            root.after(0, ask_continue)
-            root.after(0, root.wait_variable, continue_download)
-            
-            if not continue_download:
-                break
-        
-        # Short pause between videos
-        time.sleep(2)
-    
-    # All downloads complete
-    if is_downloading:
-        elapsed_time = time.time() - current_download_info.get('start_time', time.time())
-        root.after(0, lambda: update_status(f"✅ All downloads completed in {format_time(elapsed_time)}", "green"))
-        root.after(0, lambda: progress_details.config(text=f"Saved to: {DOWNLOAD_DIR}"))
-        root.after(500, open_after_complete)
-    
-    # Reset download state
-    is_downloading = False
-    download_paused = False
-    root.after(0, lambda: download_button.config(state="normal"))
-    root.after(0, lambda: fetch_button.config(state="normal"))
-    root.after(0, lambda: pause_button.config(state="disabled"))
-    root.after(5000, clear_download_info)
-
-def download_single_video(url, fmt, quality, format_type):
-    """Download a single video"""
-    ensure_dir()
-    
-    if format_type == "MP4":
-        ydl_opts = {
-            "format": f"{fmt}+bestaudio/best",
-            "merge_output_format": "mp4",
-            "outtmpl": os.path.join(DOWNLOAD_DIR, "%(title)s.%(ext)s"),
-            "progress_hooks": [progress_hook],
+    # -------------------------------- metadata ---------------------------------------------------------
+    @staticmethod
+    def fetch_info(url, expand_playlist):
+        """Fetch metadata. Playlist entries are listed without per-video
+        format lookups, which keeps big playlists fast."""
+        opts = {
             "quiet": True,
             "no_warnings": True,
-            "noplaylist": True,  # Always download single video
-            "continuedl": True,
-            "retries": 10,
-            "fragment_retries": 10,
-            "skip_unavailable_fragments": True,
+            "skip_download": True,
+            "extract_flat": "in_playlist",
+            "noplaylist": not expand_playlist,
         }
-    else:
-        ydl_opts = {
-            "format": "bestaudio/best",
-            "outtmpl": os.path.join(DOWNLOAD_DIR, "%(title)s.%(ext)s"),
-            "progress_hooks": [progress_hook],
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
+
+    @staticmethod
+    def playlist_entries(info):
+        videos = []
+        for position, entry in enumerate(info.get("entries") or [], start=1):
+            if not entry:
+                continue
+            video_id = entry.get("id")
+            url = entry.get("webpage_url") or entry.get("url") or ""
+            if not url.startswith("http") and video_id:
+                url = f"https://www.youtube.com/watch?v={video_id}"
+            if not url:
+                continue
+            thumbnail = entry.get("thumbnail")
+            if not thumbnail and entry.get("thumbnails"):
+                thumbnail = entry["thumbnails"][-1].get("url")
+            videos.append(
+                {
+                    "index": position,
+                    "title": entry.get("title") or f"Video {position}",
+                    "duration": entry.get("duration") or 0,
+                    "url": url,
+                    "thumbnail": thumbnail or "",
+                }
+            )
+        return videos
+
+    @staticmethod
+    def quality_options(info):
+        """Map of height -> approximate video-stream size in bytes."""
+        options = {}
+        for fmt in info.get("formats") or []:
+            height = fmt.get("height")
+            if not height or fmt.get("vcodec") == "none" or height > MAX_HEIGHT:
+                continue
+            size = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+            options[height] = max(options.get(height, 0), size)
+        return options
+
+    # ------------------------------------- downloading --------------------------------------
+    @staticmethod
+    def format_selector(fmt_type, height):
+        if fmt_type == "MP3":
+            return "bestaudio/best"
+        return (
+            f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]"
+            f"/bestvideo[height<={height}]+bestaudio"
+            f"/best[height<={height}]"
+        )
+
+    def build_options(self, download_dir, fmt_type, height, ffmpeg_path, prefix=""):
+        opts = {
+            "format": self.format_selector(fmt_type, height),
+            "outtmpl": os.path.join(download_dir, f"{prefix}%(title)s.%(ext)s"),
+            "progress_hooks": [self._progress_hook],
+            "postprocessor_hooks": [self._postprocessor_hook],
+            "ffmpeg_location": ffmpeg_path,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
-            "postprocessors": [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': 'mp3',
-                'preferredquality': '192',
-            }],
-            "postprocessor_args": [
-                '-ar', '44100',
-                '-ac', '2',
-                '-b:a', '192k'
-            ],
             "continuedl": True,
             "retries": 10,
             "fragment_retries": 10,
             "skip_unavailable_fragments": True,
         }
-    
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
-        return True
-    except Exception as e:
-        print(f"Error downloading video: {e}")
-        return False
+        if fmt_type == "MP3":
+            opts["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ]
+        else:
+            opts["merge_output_format"] = "mp4"
+        return opts
 
-def progress_hook(d):
-    if d["status"] == "downloading":
-        percent = 0
+    def _check_control(self):
+        if self.cancel_event.is_set():
+            raise yt_dlp.utils.DownloadCancelled()
+        while self.pause_event.is_set():
+            if self.cancel_event.is_set():
+                raise yt_dlp.utils.DownloadCancelled()
+            time.sleep(0.3)
+
+    def _progress_hook(self, d):
+        self._check_control()
+        if d.get("status") != "downloading" or not self._on_progress:
+            return
+        now = time.monotonic()
+        if now - self._last_emit < self.EMIT_INTERVAL:
+            return
+        self._last_emit = now
+        done = d.get("downloaded_bytes") or 0
+        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+        percent = (done / total * 100) if total else 0
+        self._on_progress(percent, d.get("speed"), d.get("eta"), done, total)
+
+    def _postprocessor_hook(self, d):
+        if d.get("status") != "started" or not self._on_stage:
+            return
+        name = d.get("postprocessor", "")
+        if name == "Merger":
+            self._on_stage("Merging audio and video streams...")
+        elif name == "ExtractAudio":
+            self._on_stage("Converting to MP3...")
+        else:
+            self._on_stage("Processing...")
+
+    def _download_one(self, url, download_dir, fmt_type, height, ffmpeg_path, prefix):
+        opts = self.build_options(download_dir, fmt_type, height, ffmpeg_path, prefix)
         try:
-            percent_str = d.get("_percent_str", "0%").strip().replace("%", "").replace(",", "")
-            percent = float(percent_str) if percent_str.replace('.', '', 1).isdigit() else 0
-        except:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            return "ok", ""
+        except Exception as exc:  # yt-dlp wraps many error types
+            if self.cancel_event.is_set():
+                return "cancelled", ""
+            return "error", clean_error(exc)
+
+    def run_queue(
+        self,
+        videos,
+        download_dir,
+        fmt_type,
+        height,
+        ffmpeg_path,
+        on_video_start,
+        on_progress,
+        on_stage,
+    ):
+        """Download videos one at a time. Failed videos are skipped and
+        reported in the returned summary instead of stopping the queue."""
+        self._on_progress = on_progress
+        self._on_stage = on_stage
+        os.makedirs(download_dir, exist_ok=True)
+
+        total = len(videos)
+        completed = 0
+        failures = []
+        for position, video in enumerate(videos, start=1):
+            if self.cancel_event.is_set():
+                break
+            on_video_start(position, total, video["title"])
+            prefix = ""
+            if total > 1 and video.get("index"):
+                prefix = f"{video['index']:02d} - "
+            status, message = self._download_one(
+                video["url"], download_dir, fmt_type, height, ffmpeg_path, prefix
+            )
+            if status == "cancelled":
+                break
+            if status == "ok":
+                completed += 1
+            else:
+                failures.append((video["title"], message))
+
+        return {
+            "total": total,
+            "done": completed,
+            "failures": failures,
+            "cancelled": self.cancel_event.is_set(),
+        }
+
+
+# ------------------------------ App ----------------------
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        self.title("YouTube Video Downloader")
+        self._fit_to_screen()
+        self.configure(fg_color=BG)
+
+        self.downloader = Downloader()
+        self.download_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+
+        self.ui_queue = queue.Queue()
+        self.playlist_videos = []
+        self.selected_videos = []
+        self.single_video = None
+        self.quality_sizes = {}  # "1080p" -> bytes
+        self.is_fetching = False
+        self.is_downloading = False
+        self.started_at = 0.0
+        self.queue_position = (0, 0)
+        self._thumb_token = 0
+        self._thumb_image = None
+
+        self.format_var = tk.StringVar(value="MP4")
+        self.res_var = tk.StringVar()
+        self.playlist_var = tk.BooleanVar(value=False)
+
+        self._make_fonts()
+        self._build_ui()
+        self._update_buttons()
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(50, self._poll_ui_queue)
+        self.url_entry.focus_set()
+
+    def _fit_to_screen(self):
+        """Open at 1100x820 when it fits, smaller on short screens. The form
+        area scrolls, so a small window never hides the buttons."""
+        try:
+            scale = self._get_window_scaling()  # CTk multiplies geometry by this
+        except Exception:
+            scale = 1.0
+        usable_w = int(self.winfo_screenwidth() / scale) - 80
+        usable_h = int(self.winfo_screenheight() / scale) - 140  # menu bar, dock, title bar
+        width = max(860, min(1100, usable_w))
+        height = max(520, min(820, usable_h))
+        self.geometry(f"{width}x{height}")
+        self.minsize(860, 520)
+
+    # ---- thread-safe UI plumbing -----------------------------------------
+    def ui(self, fn, *args):
+        """Schedule fn(*args) on the main thread. Safe to call from workers."""
+        self.ui_queue.put((fn, args))
+
+    def _poll_ui_queue(self):
+        try:
+            while True:
+                fn, args = self.ui_queue.get_nowait()
+                try:
+                    fn(*args)
+                except Exception as exc:
+                    print(f"UI callback failed: {exc!r}")
+        except queue.Empty:
             pass
-        
-        downloaded = d.get("_downloaded_bytes_str", "")
-        total = d.get("_total_bytes_str", "")
-        speed = d.get("_speed_str", "N/A")
-        eta = d.get("_eta_str", "")
-        if eta.isdigit():
-            eta = format_time(int(eta))
-        
-        root.after(0, lambda: update_progress_with_label(percent, speed=speed, eta=eta, downloaded=downloaded, total=total))
-        
-        # Update status with video progress if in playlist
-        if current_download_info.get('total_videos', 1) > 1:
-            root.after(0, lambda: update_status(
-                f"⬇ Video {current_video_index}/{current_download_info['total_videos']} - {percent:.1f}%", "blue"))
+        self.after(50, self._poll_ui_queue)
+
+    # ---- building the window ---------------------------------------------
+    def _make_fonts(self):
+        family = "Segoe UI"
+        self.f_title = ctk.CTkFont(family=family, size=20, weight="bold")
+        self.f_head = ctk.CTkFont(family=family, size=13, weight="bold")
+        self.f_body = ctk.CTkFont(family=family, size=12)
+        self.f_small = ctk.CTkFont(family=family, size=11)
+        self.f_tiny = ctk.CTkFont(family=family, size=10)
+        self.f_big = ctk.CTkFont(family=family, size=14, weight="bold")
+        self.f_italic = ctk.CTkFont(family=family, size=11, slant="italic")
+
+    def _card(self, parent, pady=(0, 12)):
+        frame = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=12)
+        frame.pack(fill="x", pady=pady)
+        return frame
+
+    def _build_ui(self):
+        # Pack order matters. The footer and status bar are packed to the bottom
+        # first, so they keep their space however short the window gets. The
+        # body is packed last and takes whatever is left.
+        header = ctk.CTkFrame(self, fg_color="transparent", height=52)
+        header.pack(fill="x", padx=24, pady=(14, 4))
+        header.pack_propagate(False)
+        ctk.CTkLabel(
+            header, text="YouTube Downloader", font=self.f_title, text_color=TEXT
+        ).pack(side="left")
+        ctk.CTkLabel(
+            header, text="v3.1", font=self.f_tiny, text_color=MUTED
+        ).pack(side="right", pady=(10, 0))
+
+        self._build_footer()
+        self._build_status_bar()
+
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=24, pady=(4, 8))
+
+        # The left column scrolls, so nothing is cut off in a small window.
+        left = ctk.CTkScrollableFrame(body, fg_color="transparent")
+        left.pack(side="left", fill="both", expand=True, padx=(0, 16))
+        right = ctk.CTkFrame(body, fg_color="transparent", width=340)
+        right.pack(side="right", fill="y")
+        right.pack_propagate(False)
+
+        self._build_url_card(left)
+        self._build_options_card(left)
+        self._build_info_card(left)
+        self._build_settings_card(left)
+        self._build_actions(left)
+        self._build_progress_card(left)
+        self._build_thumbnail_card(right)
+
+    def _build_url_card(self, parent):
+        card = self._card(parent)
+        ctk.CTkLabel(
+            card, text="YouTube URL", font=self.f_head, text_color=TEXT
+        ).pack(anchor="w", padx=16, pady=(12, 4))
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(0, 14))
+
+        self.url_entry = ctk.CTkEntry(
+            row,
+            placeholder_text="Paste a video or playlist link...",
+            font=self.f_body,
+            height=42,
+            corner_radius=8,
+            fg_color=CARD_ALT,
+            border_color=BORDER,
+            border_width=1,
+            text_color=TEXT,
+            placeholder_text_color=MUTED,
+        )
+        self.url_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        # Bound to the entry only, so Enter elsewhere in the window does nothing.
+        self.url_entry.bind("<Return>", self.on_fetch)
+
+        self.fetch_button = ctk.CTkButton(
+            row,
+            text="Fetch info",
+            command=self.on_fetch,
+            font=self.f_head,
+            height=42,
+            width=140,
+            corner_radius=8,
+            fg_color=BLUE,
+            hover_color="#2980b9",
+            text_color="white",
+        )
+        self.fetch_button.pack(side="right")
+
+    def _build_options_card(self, parent):
+        card = self._card(parent)
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=12)
+
+        ctk.CTkCheckBox(
+            row,
+            text="Download playlist",
+            variable=self.playlist_var,
+            font=self.f_body,
+            text_color=TEXT,
+            checkbox_width=18,
+            checkbox_height=18,
+            fg_color=ACCENT,
+            hover_color=ACCENT_H,
+            border_color="#3a3c4a",
+        ).pack(side="left", padx=(0, 18))
+
+        self.folder_button = ctk.CTkButton(
+            row,
+            text="Change folder",
+            command=self.change_folder,
+            font=self.f_small,
+            height=34,
+            width=130,
+            corner_radius=8,
+            fg_color=CARD_ALT,
+            hover_color=BORDER,
+            text_color=TEXT,
+        )
+        self.folder_button.pack(side="left", padx=(0, 12))
+
+        self.folder_label = ctk.CTkLabel(
+            row,
+            text=f"Save to: {os.path.basename(self.download_dir)}",
+            font=self.f_small,
+            text_color=MUTED,
+        )
+        self.folder_label.pack(side="left")
+
+    def _build_info_card(self, parent):
+        card = self._card(parent)
+        ctk.CTkLabel(
+            card, text="VIDEO INFORMATION", font=self.f_tiny, text_color=MUTED
+        ).pack(anchor="w", padx=16, pady=(12, 4))
+        self.title_label = ctk.CTkLabel(
+            card,
+            text="Title: -",
+            font=self.f_body,
+            text_color=TEXT,
+            anchor="w",
+            justify="left",
+            wraplength=620,
+        )
+        self.title_label.pack(anchor="w", padx=16, pady=(0, 2))
+        self.duration_label = ctk.CTkLabel(
+            card, text="Duration: -", font=self.f_small, text_color=MUTED, anchor="w"
+        )
+        self.duration_label.pack(anchor="w", padx=16, pady=(0, 14))
+
+    def _build_settings_card(self, parent):
+        card = self._card(parent)
+        ctk.CTkLabel(
+            card, text="DOWNLOAD SETTINGS", font=self.f_tiny, text_color=MUTED
+        ).pack(anchor="w", padx=16, pady=(12, 6))
+
+        combo_style = dict(
+            corner_radius=8,
+            height=36,
+            font=self.f_body,
+            fg_color=CARD_ALT,
+            border_color=BORDER,
+            button_color=ACCENT,
+            button_hover_color=ACCENT_H,
+            dropdown_fg_color=CARD_ALT,
+            dropdown_text_color=TEXT,
+            text_color=TEXT,
+        )
+
+        format_row = ctk.CTkFrame(card, fg_color="transparent")
+        format_row.pack(fill="x", padx=16, pady=(0, 10))
+        ctk.CTkLabel(
+            format_row, text="Format", font=self.f_body, text_color=TEXT, width=70, anchor="w"
+        ).pack(side="left")
+        self.format_menu = ctk.CTkComboBox(
+            format_row,
+            variable=self.format_var,
+            values=["MP4", "MP3"],
+            state="readonly",
+            width=120,
+            command=self._on_format_change,
+            **combo_style,
+        )
+        self.format_menu.pack(side="left", padx=(10, 20))
+
+        quality_row = ctk.CTkFrame(card, fg_color="transparent")
+        quality_row.pack(fill="x", padx=16, pady=(0, 8))
+        ctk.CTkLabel(
+            quality_row, text="Quality", font=self.f_body, text_color=TEXT, width=70, anchor="w"
+        ).pack(side="left")
+        self.res_menu = ctk.CTkComboBox(
+            quality_row,
+            variable=self.res_var,
+            values=[""],
+            state="disabled",
+            command=lambda _choice: self._update_size_label(),
+            **combo_style,
+        )
+        self.res_menu.pack(side="left", fill="x", expand=True, padx=(10, 0))
+
+        self.size_label = ctk.CTkLabel(
+            card,
+            text="Estimated size per video: -",
+            font=self.f_small,
+            text_color=MUTED,
+            anchor="w",
+        )
+        self.size_label.pack(anchor="w", padx=16, pady=(0, 14))
+
+    def _build_actions(self, parent):
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", pady=(0, 12))
+
+        self.download_button = ctk.CTkButton(
+            row,
+            text="DOWNLOAD",
+            command=self.on_download,
+            font=self.f_big,
+            height=48,
+            corner_radius=10,
+            fg_color=ACCENT,
+            hover_color=ACCENT_H,
+            text_color="white",
+        )
+        self.download_button.pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        self.pause_button = ctk.CTkButton(
+            row,
+            text="Pause",
+            command=self.toggle_pause,
+            font=self.f_body,
+            height=48,
+            width=120,
+            corner_radius=10,
+            fg_color=CARD_ALT,
+            hover_color=BORDER,
+            text_color=TEXT,
+        )
+        self.pause_button.pack(side="left", padx=(0, 10))
+
+        self.cancel_button = ctk.CTkButton(
+            row,
+            text="Cancel",
+            command=self.on_cancel,
+            font=self.f_body,
+            height=48,
+            width=120,
+            corner_radius=10,
+            fg_color=CARD_ALT,
+            hover_color="#4a2a30",
+            text_color=TEXT,
+        )
+        self.cancel_button.pack(side="left")
+
+    def _build_progress_card(self, parent):
+        card = self._card(parent, pady=(0, 10))
+        ctk.CTkLabel(
+            card, text="DOWNLOAD PROGRESS", font=self.f_tiny, text_color=MUTED
+        ).pack(anchor="w", padx=16, pady=(12, 4))
+
+        self.video_progress = ctk.CTkLabel(
+            card, text="", font=self.f_italic, text_color=ACCENT, anchor="w", height=18
+        )
+        self.video_progress.pack(anchor="w", padx=16, pady=(0, 2))
+
+        self.download_title = ctk.CTkLabel(
+            card,
+            text="",
+            font=self.f_head,
+            text_color=TEXT,
+            anchor="w",
+            wraplength=620,
+            justify="left",
+            height=22,
+        )
+        self.download_title.pack(anchor="w", padx=16, pady=(0, 2))
+
+        self.format_label = ctk.CTkLabel(
+            card, text="", font=self.f_small, text_color=MUTED, anchor="w", height=18
+        )
+        self.format_label.pack(anchor="w", padx=16, pady=(0, 8))
+
+        bar_row = ctk.CTkFrame(card, fg_color="transparent")
+        bar_row.pack(fill="x", padx=16, pady=(0, 6))
+        self.progress_bar = ctk.CTkProgressBar(
+            bar_row, height=14, corner_radius=7, fg_color=CARD_ALT, progress_color=ACCENT
+        )
+        self.progress_bar.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.progress_bar.set(0)
+        self.progress_percent = ctk.CTkLabel(
+            bar_row, text="0%", font=self.f_head, text_color=TEXT, width=52
+        )
+        self.progress_percent.pack(side="right")
+
+        self.progress_details = ctk.CTkLabel(
+            card,
+            text="",
+            font=self.f_small,
+            text_color=MUTED,
+            anchor="w",
+            wraplength=620,
+            justify="left",
+            height=20,
+        )
+        self.progress_details.pack(anchor="w", padx=16, pady=(0, 14))
+
+    def _build_status_bar(self):
+        self.status_label = ctk.CTkLabel(
+            self,
+            text="  Ready",
+            font=self.f_small,
+            text_color=MUTED,
+            anchor="w",
+            height=28,
+            fg_color=CARD,
+            corner_radius=8,
+        )
+        self.status_label.pack(side="bottom", fill="x", padx=24, pady=(0, 6))
+
+    def _build_thumbnail_card(self, parent):
+        card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=12)
+        card.pack(fill="both", expand=True)
+        ctk.CTkLabel(
+            card, text="THUMBNAIL", font=self.f_tiny, text_color=MUTED
+        ).pack(anchor="w", padx=16, pady=(12, 8))
+        self.thumbnail_label = ctk.CTkLabel(
+            card,
+            text="Thumbnail will appear here",
+            font=self.f_small,
+            text_color=MUTED,
+            fg_color=CARD_ALT,
+            corner_radius=8,
+            height=200,
+            anchor="center",
+        )
+        self.thumbnail_label.pack(fill="x", padx=16, pady=(0, 10))
+
+    def _build_footer(self):
+        footer = ctk.CTkFrame(self, fg_color="transparent", height=40)
+        footer.pack(side="bottom", fill="x", padx=24, pady=(0, 10))
+        footer.pack_propagate(False)
+        ctk.CTkLabel(
+            footer,
+            text="YouTube Downloader v3.1, for personal use only",
+            font=self.f_tiny,
+            text_color=MUTED,
+        ).pack(side="left", pady=10)
+        ctk.CTkButton(
+            footer,
+            text="Open downloads",
+            command=lambda: open_folder(self.download_dir),
+            font=self.f_small,
+            height=34,
+            width=160,
+            corner_radius=8,
+            fg_color=CARD,
+            hover_color=BORDER,
+            text_color=TEXT,
+        ).pack(side="right", pady=6)
+
+    # ---- small UI helpers ---------------------------------------------------
+    def set_status(self, text, color="black"):
+        self.status_label.configure(
+            text=f"  {text}", text_color=STATUS_COLORS.get(color, MUTED)
+        )
+
+    def _update_buttons(self):
+        busy = self.is_fetching or self.is_downloading
+        self.fetch_button.configure(state="disabled" if busy else "normal")
+        self.download_button.configure(state="disabled" if busy else "normal")
+        self.folder_button.configure(state="disabled" if self.is_downloading else "normal")
+        active = "normal" if self.is_downloading else "disabled"
+        self.pause_button.configure(state=active)
+        self.cancel_button.configure(state=active)
+
+    def _clear_progress(self):
+        self.download_title.configure(text="")
+        self.format_label.configure(text="")
+        self.video_progress.configure(text="")
+        self.progress_details.configure(text="")
+        self.progress_bar.set(0)
+        self.progress_percent.configure(text="0%")
+
+    def _clear_progress_if_idle(self):
+        if not self.is_downloading:
+            self._clear_progress()
+
+    # ---- fetching ---------------------------------------------------------
+    def on_fetch(self, _event=None):
+        if self.is_fetching or self.is_downloading:
+            return
+        url = self.url_entry.get().strip()
+        # A link pasted twice ends up as "https://...https://...". Keep the first one.
+        pieces = [p for p in re.split(r"(?=https?://)", url) if p.strip()]
+        if len(pieces) > 1:
+            url = pieces[0].strip()
+            self.url_entry.delete(0, "end")
+            self.url_entry.insert(0, url)
+        if not url:
+            self.set_status("Please enter a URL", "red")
+            return
+        if not looks_like_youtube(url):
+            self.set_status("That doesn't look like a YouTube link", "red")
+            return
+
+        self.is_fetching = True
+        self._reset_media_state()
+        self._update_buttons()
+        self.set_status("Fetching video info...", "blue")
+        threading.Thread(
+            target=self._fetch_worker,
+            args=(url, self.playlist_var.get()),
+            daemon=True,
+        ).start()
+
+    def _reset_media_state(self):
+        """Forget everything from the previous fetch so nothing stale gets downloaded."""
+        self.playlist_videos = []
+        self.selected_videos = []
+        self.single_video = None
+        self.quality_sizes = {}
+        self.res_var.set("")
+        self.res_menu.configure(values=[""])
+        self.title_label.configure(text="Title: -")
+        self.duration_label.configure(text="Duration: -")
+        self._clear_progress()
+        self._clear_thumbnail()
+        self._refresh_quality_widgets()
+
+    def _fetch_worker(self, url, expand_playlist):
+        try:
+            info = Downloader.fetch_info(url, expand_playlist)
+            if not info:
+                raise RuntimeError("No information was returned for that link.")
+            if "entries" in info:
+                videos = Downloader.playlist_entries(info)
+                if not videos:
+                    raise RuntimeError("The playlist is empty or unavailable.")
+                self.ui(self._show_playlist_dialog, info.get("title") or "Playlist", videos)
+            else:
+                self.ui(self._apply_single, info, url)
+        except Exception as exc:
+            self.ui(self._fetch_failed, clean_error(exc))
+
+    def _fetch_failed(self, message):
+        self.selected_videos = []
+        self.single_video = None
+        self.is_fetching = False
+        self._update_buttons()
+        self.set_status("Failed to fetch info", "red")
+        messagebox.showerror("Error", f"Failed to fetch info:\n{message}")
+
+    def _finish_fetch(self, status, color):
+        self.is_fetching = False
+        self._update_buttons()
+        self.set_status(status, color)
+
+    def _apply_single(self, info, entered_url):
+        options = Downloader.quality_options(info)
+        if not options:
+            self._fetch_failed("No video formats were found for this link.")
+            return
+        title = info.get("title") or "Unknown title"
+        self.single_video = {
+            "title": title,
+            "url": info.get("webpage_url") or entered_url,
+        }
+        self.title_label.configure(text=f"Title: {title[:80]}{'...' if len(title) > 80 else ''}")
+        self.duration_label.configure(text=f"Duration: {format_time(info.get('duration'))}")
+        self._load_thumbnail(info.get("thumbnail"))
+        self._apply_quality_options(options)
+        self._finish_fetch("Ready to download", "green")
+
+    # ---- playlist selection ---------------------------------------------------
+    def _show_playlist_dialog(self, playlist_title, videos):
+        self.playlist_videos = videos
+
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Select videos to download")
+        dialog.geometry("720x540")
+        dialog.configure(fg_color=BG)
+        dialog.transient(self)
+        self.after(150, lambda: self._safe_grab(dialog))
+
+        def cancel():
+            dialog.destroy()
+            self._finish_fetch("Playlist selection cancelled", "orange")
+
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+
+        head = ctk.CTkFrame(dialog, fg_color="transparent")
+        head.pack(fill="x", padx=16, pady=(14, 6))
+        ctk.CTkLabel(
+            head,
+            text=f"Playlist: {playlist_title}",
+            font=self.f_head,
+            text_color=TEXT,
+            anchor="w",
+            wraplength=660,
+            justify="left",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            head, text=f"{len(videos)} videos", font=self.f_small, text_color=MUTED
+        ).pack(anchor="w")
+
+        listbox_frame = ctk.CTkFrame(dialog, fg_color=CARD, corner_radius=10)
+        listbox_frame.pack(fill="both", expand=True, padx=16, pady=6)
+        scrollbar = ctk.CTkScrollbar(listbox_frame)
+        scrollbar.pack(side="right", fill="y", padx=(0, 4), pady=6)
+        listbox = tk.Listbox(
+            listbox_frame,
+            selectmode=tk.MULTIPLE,
+            yscrollcommand=scrollbar.set,
+            font=("Segoe UI", 10),
+            bg=CARD_ALT,
+            fg=TEXT,
+            selectbackground=ACCENT,
+            selectforeground="white",
+            activestyle="none",
+            borderwidth=0,
+            highlightthickness=0,
+            exportselection=False,
+        )
+        listbox.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        scrollbar.configure(command=listbox.yview)
+        for video in videos:
+            listbox.insert(
+                tk.END,
+                f"{video['index']}. {video['title'][:70]}  [{format_time(video['duration'])}]",
+            )
+        listbox.selection_set(0, tk.END)
+
+        def confirm():
+            picked = listbox.curselection()
+            if not picked:
+                messagebox.showwarning(
+                    "No selection", "Select at least one video to download.", parent=dialog
+                )
+                return
+            self.selected_videos = [videos[i] for i in picked]
+            dialog.destroy()
+            first = self.selected_videos[0]
+            shown = playlist_title if len(playlist_title) <= 70 else playlist_title[:70] + "..."
+            self.title_label.configure(text=f"Playlist: {shown}")
+            self.duration_label.configure(
+                text=f"{len(videos)} videos in the playlist, {len(picked)} selected"
+            )
+            self._load_thumbnail(first.get("thumbnail"))
+            self.set_status("Loading quality options...", "blue")
+            threading.Thread(
+                target=self._formats_worker,
+                args=(first["url"], len(picked)),
+                daemon=True,
+            ).start()
+
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.pack(fill="x", padx=16, pady=(6, 14))
+        ctk.CTkButton(
+            buttons,
+            text="Select all",
+            width=100,
+            fg_color=CARD_ALT,
+            hover_color=BORDER,
+            text_color=TEXT,
+            command=lambda: listbox.selection_set(0, tk.END),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            buttons,
+            text="Deselect all",
+            width=100,
+            fg_color=CARD_ALT,
+            hover_color=BORDER,
+            text_color=TEXT,
+            command=lambda: listbox.selection_clear(0, tk.END),
+        ).pack(side="left")
+        ctk.CTkButton(
+            buttons,
+            text="Confirm",
+            width=110,
+            fg_color=ACCENT,
+            hover_color=ACCENT_H,
+            text_color="white",
+            command=confirm,
+        ).pack(side="right")
+        ctk.CTkButton(
+            buttons,
+            text="Cancel",
+            width=90,
+            fg_color=CARD_ALT,
+            hover_color=BORDER,
+            text_color=TEXT,
+            command=cancel,
+        ).pack(side="right", padx=(0, 8))
+
+    @staticmethod
+    def _safe_grab(dialog):
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            pass  # window wasn't viewable yet; the dialog still works without the grab
+
+    def _formats_worker(self, first_url, count):
+        """Quality options come from the first selected video and are applied
+        as a height limit to every video, so a missing format ID can't break
+        the rest of the playlist."""
+        try:
+            info = Downloader.fetch_info(first_url, False)
+            options = Downloader.quality_options(info)
+            if not options:
+                raise RuntimeError("No video formats were found for the first selected video.")
+            self.ui(self._apply_quality_options, options)
+            self.ui(self._finish_fetch, f"{count} videos selected", "green")
+        except Exception as exc:
+            self.ui(self._fetch_failed, clean_error(exc))
+
+    # -------------------------------- quality / format widgets ---------------------------------------------
+    def _apply_quality_options(self, options):
+        heights = sorted(options, reverse=True)
+        self.quality_sizes = {f"{h}p": options[h] for h in heights}
+        self.res_menu.configure(values=list(self.quality_sizes))
+        self.res_var.set("")
+        self._refresh_quality_widgets()
+
+    def _refresh_quality_widgets(self):
+        labels = list(self.quality_sizes)
+        if self.format_var.get() == "MP3" or not labels:
+            self.res_menu.configure(state="disabled")
         else:
-            root.after(0, lambda: update_status(f"⬇ Downloading... {percent:.1f}%", "blue"))
-    
-    elif d["status"] == "finished":
-        root.after(0, lambda: update_status("🔄 Processing...", "orange"))
-        format_type = current_download_info.get('format', 'MP4')
-        if format_type == "MP4":
-            root.after(0, lambda: progress_details.config(text="Merging audio and video streams..."))
+            self.res_menu.configure(state="readonly")
+            if self.res_var.get() not in self.quality_sizes:
+                self.res_var.set(labels[0])
+        self._update_size_label()
+
+    def _on_format_change(self, _choice=None):
+        self._refresh_quality_widgets()
+
+    def _update_size_label(self):
+        if self.format_var.get() == "MP3":
+            text = "Estimated size: 3-10 MB per video (audio)"
         else:
-            root.after(0, lambda: progress_details.config(text="Converting to MP3..."))
+            size = self.quality_sizes.get(self.res_var.get())
+            if size:
+                text = f"Estimated size per video: about {format_size(size)} plus audio"
+            else:
+                text = "Estimated size per video: unknown"
+        self.size_label.configure(text=text)
 
-def open_after_complete():
-    if messagebox.askyesno("Download Complete", f"Files saved to:\n{DOWNLOAD_DIR}\n\nOpen download folder?"):
-        open_download_folder()
+    # ------------------------------------------- thumbnail --------------------------------------------
+    def _load_thumbnail(self, url):
+        if not url:
+            self._clear_thumbnail()
+            return
+        self._thumb_token += 1
+        token = self._thumb_token
+        self.thumbnail_label.configure(image=None, text="Loading thumbnail...")
+        threading.Thread(target=self._thumb_worker, args=(url, token), daemon=True).start()
 
-def change_download_folder():
-    global DOWNLOAD_DIR
-    folder = filedialog.askdirectory(title="Select Download Folder", initialdir=DOWNLOAD_DIR)
-    if folder:
-        DOWNLOAD_DIR = folder
-        ensure_dir()
-        folder_label.config(text=f"Save to: {os.path.basename(DOWNLOAD_DIR)}")
-        update_status(f"✅ Folder changed to: {DOWNLOAD_DIR}", "green")
+    def _thumb_worker(self, url, token):
+        try:
+            response = requests.get(url, timeout=10)
+            response.raise_for_status()
+            img = Image.open(BytesIO(response.content)).convert("RGB")
+            width, height = img.size
+            ratio = min(320 / width, 180 / height)
+            size = (max(1, int(width * ratio)), max(1, int(height * ratio)))
+            img = img.resize(size, Image.Resampling.LANCZOS)
+            self.ui(self._show_thumbnail, img, token)
+        except Exception as exc:
+            print(f"Thumbnail failed: {exc!r}")
+            self.ui(self._thumbnail_failed, token)
 
-def cancel_download():
-    """Cancel the current download"""
-    global is_downloading, download_paused
-    if is_downloading:
-        if messagebox.askyesno("Cancel Download", "Are you sure you want to cancel the download?"):
-            is_downloading = False
-            download_paused = False
-            update_status("❌ Download cancelled", "red")
-            download_button.config(state="normal")
-            fetch_button.config(state="normal")
-            pause_button.config(state="disabled", text="⏸ Pause")
-            clear_download_info()
+    def _show_thumbnail(self, img, token):
+        if token != self._thumb_token:  # a newer fetch replaced this one
+            return
+        self._thumb_image = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
+        self.thumbnail_label.configure(image=self._thumb_image, text="")
 
-# ---------------- GUI ----------------
-root = tk.Tk()
-root.title("YouTube Video Downloader")
-root.geometry("1000x800")  # Increased height for new controls
-root.resizable(True, True)
+    def _thumbnail_failed(self, token):
+        if token == self._thumb_token:
+            self.thumbnail_label.configure(image=None, text="No thumbnail available")
 
-style = ttk.Style()
-style.theme_use('clam')
-style.configure("Title.TLabel", font=("Arial", 11, "bold"))
+    def _clear_thumbnail(self):
+        self._thumb_token += 1
+        self._thumb_image = None
+        self.thumbnail_label.configure(image=None, text="Thumbnail will appear here")
 
-main_frame = ttk.Frame(root, padding="20")
-main_frame.pack(fill=tk.BOTH, expand=True)
+    # ------------------------------------- downloading --------------------------------------
+    def on_download(self):
+        if self.is_downloading or self.is_fetching:
+            return
 
-# Create a main container with two columns
-main_container = ttk.Frame(main_frame)
-main_container.pack(fill=tk.BOTH, expand=True, pady=(0,10))
+        if self.selected_videos:
+            videos = list(self.selected_videos)
+        elif self.single_video:
+            videos = [self.single_video]
+        else:
+            messagebox.showwarning("Nothing to download", "Fetch a video or playlist first.")
+            return
 
-# Left column for controls
-left_column = ttk.Frame(main_container)
-left_column.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0,20))
+        ffmpeg_path = get_ffmpeg_path()
+        if not ffmpeg_path:
+            messagebox.showerror(
+                "FFmpeg missing",
+                "ffmpeg is needed to merge video and audio (MP4) and to convert audio (MP3).\n\n"
+                "macOS: brew install ffmpeg\n"
+                "Windows: download ffmpeg and add it to PATH\n"
+                "Linux: install it with your package manager",
+            )
+            self.set_status("FFmpeg not found", "red")
+            return
 
-# Right column for thumbnail
-right_column = ttk.Frame(main_container, width=340)
-right_column.pack(side=tk.RIGHT, fill=tk.Y, expand=False)
-right_column.pack_propagate(False)
+        fmt_type = self.format_var.get()
+        height = None
+        if fmt_type == "MP4":
+            label = self.res_var.get()
+            if label not in self.quality_sizes:
+                messagebox.showwarning("Missing selection", "Select a quality first.")
+                return
+            height = int(label.rstrip("p"))
+            summary = f"MP4 at {label}"
+        else:
+            summary = "MP3 (192 kbps)"
 
-# URL input
-url_frame = ttk.Frame(left_column)
-url_frame.pack(fill=tk.X, pady=(0,10))
-ttk.Label(url_frame, text="YouTube URL:", style="Title.TLabel").pack(anchor=tk.W)
-url_entry = ttk.Entry(url_frame, width=60, font=("Arial",10))
-url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0,10))
-fetch_button = ttk.Button(url_frame, text="🔍 Fetch Info", command=fetch_info_thread)
-fetch_button.pack(side=tk.RIGHT)
+        if len(videos) > 1:
+            question = (
+                f"Download {len(videos)} videos as {summary}?\n"
+                "This can take a while and use a lot of disk space."
+            )
+        else:
+            question = f"Download as {summary}?"
+        if not messagebox.askyesno("Confirm download", question):
+            return
 
-# Options
-options_frame = ttk.Frame(left_column)
-options_frame.pack(fill=tk.X, pady=10)
-playlist_var = tk.BooleanVar()
-ttk.Checkbutton(options_frame,text="Download playlist",variable=playlist_var).pack(side=tk.LEFT,padx=(0,20))
-folder_button = ttk.Button(options_frame,text="📁 Change Folder",command=change_download_folder,width=15)
-folder_button.pack(side=tk.LEFT)
-folder_label = ttk.Label(options_frame,text=f"Save to: {os.path.basename(DOWNLOAD_DIR)}", font=("Arial",9))
-folder_label.pack(side=tk.LEFT,padx=10)
+        self.downloader.reset()
+        self.is_downloading = True
+        self.started_at = time.time()
+        self.queue_position = (0, len(videos))
+        self._clear_progress()
+        self.format_label.configure(text=f"Format: {summary}")
+        self.download_title.configure(text="Preparing download...")
+        self.pause_button.configure(text="Pause")
+        self._update_buttons()
+        self.set_status("Starting download...", "blue")
 
-# Video info
-info_frame = ttk.LabelFrame(left_column,text="Video Information", padding="10")
-info_frame.pack(fill=tk.X, pady=10)
-title_label = ttk.Label(info_frame,text="Title: —",wraplength=600,font=("Arial",9))
-title_label.pack(anchor=tk.W)
-duration_label = ttk.Label(info_frame,text="Duration: —",font=("Arial",9))
-duration_label.pack(anchor=tk.W, pady=(5,0))
+        threading.Thread(
+            target=self._download_worker,
+            args=(videos, self.download_dir, fmt_type, height, ffmpeg_path),
+            daemon=True,
+        ).start()
 
-# Format and Quality selection
-format_frame = ttk.LabelFrame(left_column,text="Download Settings",padding="10")
-format_frame.pack(fill=tk.X, pady=10)
+    def _download_worker(self, videos, download_dir, fmt_type, height, ffmpeg_path):
+        try:
+            summary = self.downloader.run_queue(
+                videos,
+                download_dir,
+                fmt_type,
+                height,
+                ffmpeg_path,
+                on_video_start=lambda i, n, title: self.ui(self._on_video_start, i, n, title),
+                on_progress=lambda *a: self.ui(self._on_progress, *a),
+                on_stage=lambda text: self.ui(self._on_stage, text),
+            )
+        except Exception as exc:  # e.g. the folder can't be created
+            summary = {
+                "total": len(videos),
+                "done": 0,
+                "failures": [("Download", clean_error(exc))],
+                "cancelled": False,
+            }
+        self.ui(self._on_queue_done, summary)
 
-# Format selection row
-format_row = ttk.Frame(format_frame)
-format_row.pack(fill=tk.X, pady=(0,10))
-ttk.Label(format_row,text="Format:",font=("Arial",10)).pack(side=tk.LEFT)
-format_var = tk.StringVar(value="MP4")
-format_type_menu = ttk.Combobox(format_row, textvariable=format_var, values=["MP4", "MP3"], state="readonly", width=10, font=("Arial",10))
-format_type_menu.pack(side=tk.LEFT, padx=(10,20))
-format_var.trace("w", on_format_change)
+    def _on_video_start(self, position, total, title):
+        self.queue_position = (position, total)
+        shown = title if len(title) <= 60 else title[:60] + "..."
+        self.download_title.configure(text=f"Downloading: {shown}")
+        self.video_progress.configure(text=f"Video {position} of {total}" if total > 1 else "")
+        self.progress_bar.set(0)
+        self.progress_percent.configure(text="0%")
+        self.progress_details.configure(text="")
+        self.set_status(f"Downloading video {position} of {total}...", "blue")
 
-# Quality selection row
-quality_row = ttk.Frame(format_frame)
-quality_row.pack(fill=tk.X)
-ttk.Label(quality_row,text="Quality:",font=("Arial",10)).pack(side=tk.LEFT)
-res_var = tk.StringVar()
-res_menu = ttk.Combobox(quality_row,textvariable=res_var,state="disabled",width=40,font=("Arial",10))
-res_menu.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(10,10))
-res_menu.bind("<<ComboboxSelected>>", lambda e: update_size_label())
-size_label = ttk.Label(format_frame,text="Estimated size per video: —",font=("Arial",9))
-size_label.pack(anchor=tk.W, pady=(5,0))
+    def _on_progress(self, percent, speed, eta, done, total):
+        self.progress_bar.set(max(0.0, min(1.0, percent / 100)))
+        self.progress_percent.configure(text=f"{percent:.1f}%")
+        parts = []
+        if total:
+            parts.append(f"{format_size(done)} / {format_size(total)}")
+        if speed:
+            parts.append(f"Speed: {format_size(speed)}/s")
+        if eta:
+            parts.append(f"ETA: {format_time(eta)}")
+        self.progress_details.configure(text=" | ".join(parts))
+        position, count = self.queue_position
+        if not self.downloader.pause_event.is_set():
+            if count > 1:
+                self.set_status(f"Video {position}/{count}: {percent:.1f}%", "blue")
+            else:
+                self.set_status(f"Downloading: {percent:.1f}%", "blue")
 
-# Download button and controls
-download_control_frame = ttk.Frame(left_column)
-download_control_frame.pack(fill=tk.X, pady=20)
+    def _on_stage(self, text):
+        self.progress_details.configure(text=text)
+        self.set_status(text, "orange")
 
-download_button = ttk.Button(download_control_frame, text="⬇ DOWNLOAD", command=start_download, style="Accent.TButton")
-download_button.pack(side=tk.LEFT, padx=(0,10))
+    def _on_queue_done(self, summary):
+        self.is_downloading = False
+        self.pause_button.configure(text="Pause")
+        self._update_buttons()
 
-pause_button = ttk.Button(download_control_frame, text="⏸ Pause", command=toggle_pause, state="disabled")
-pause_button.pack(side=tk.LEFT, padx=5)
+        failures = summary["failures"]
+        done = summary["done"]
+        elapsed = format_time(time.time() - self.started_at)
 
-cancel_button = ttk.Button(download_control_frame, text="✖ Cancel", command=cancel_download)
-cancel_button.pack(side=tk.LEFT, padx=5)
+        if summary["cancelled"]:
+            self.set_status("Download cancelled", "red")
+        elif failures and done == 0:
+            self.set_status("All downloads failed", "red")
+        elif failures:
+            self.set_status(f"Finished with {len(failures)} failed", "orange")
+        else:
+            self.set_status(f"All downloads completed in {elapsed}", "green")
+            self.progress_details.configure(text=f"Saved to: {self.download_dir}")
 
-# Download info
-download_info_frame = ttk.LabelFrame(left_column,text="Download Progress",padding="15")
-download_info_frame.pack(fill=tk.X,pady=10)
+        if failures:
+            lines = [f"- {title[:60]}: {message[:120]}" for title, message in failures[:5]]
+            if len(failures) > 5:
+                lines.append(f"...and {len(failures) - 5} more")
+            messagebox.showwarning(
+                "Some downloads failed",
+                f"{len(failures)} of {summary['total']} failed:\n\n" + "\n".join(lines),
+            )
 
-# Video progress indicator
-video_progress = ttk.Label(download_info_frame, text="", font=("Arial", 9, "italic"))
-video_progress.pack(anchor=tk.W)
+        if done and not summary["cancelled"]:
+            if messagebox.askyesno(
+                "Download complete",
+                f"{done} file(s) saved to:\n{self.download_dir}\n\nOpen the folder?",
+            ):
+                open_folder(self.download_dir)
 
-download_title = ttk.Label(download_info_frame,text="",font=("Arial",10,"bold"),wraplength=600)
-download_title.pack(anchor=tk.W)
-total_size_label = ttk.Label(download_info_frame,text="",font=("Arial",9))
-total_size_label.pack(anchor=tk.W,pady=(5,0))
-progress_frame = ttk.Frame(download_info_frame)
-progress_frame.pack(fill=tk.X,pady=10)
-progress_bar = ttk.Progressbar(progress_frame,length=600,maximum=100,mode='determinate')
-progress_bar.pack(side=tk.LEFT,fill=tk.X,expand=True)
-progress_percent = ttk.Label(progress_frame,text="0%",width=5,font=("Arial",10,"bold"))
-progress_percent.pack(side=tk.RIGHT,padx=(10,0))
-progress_details = ttk.Label(download_info_frame,text="",font=("Arial",9),wraplength=600)
-progress_details.pack(anchor=tk.W,pady=(5,0))
+        self.after(5000, self._clear_progress_if_idle)
 
-# Status label
-status_label = ttk.Label(left_column,text="Ready",relief=tk.SUNKEN,anchor=tk.W,padding=(10,5),font=("Arial",10))
-status_label.pack(fill=tk.X,pady=(10,5))
+    def toggle_pause(self):
+        if not self.is_downloading:
+            return
+        pause_event = self.downloader.pause_event
+        if pause_event.is_set():
+            pause_event.clear()
+            self.pause_button.configure(text="Pause")
+            self.set_status("Download resumed", "green")
+        else:
+            pause_event.set()
+            self.pause_button.configure(text="Resume")
+            self.set_status("Download paused", "orange")
 
-# Thumbnail display in right column
-thumbnail_frame = ttk.LabelFrame(right_column, text="Video Thumbnail", padding="10")
-thumbnail_frame.pack(fill=tk.BOTH, expand=True)
+    def on_cancel(self):
+        if not self.is_downloading:
+            return
+        if messagebox.askyesno("Cancel download", "Stop the download?"):
+            self.downloader.cancel_event.set()
+            self.downloader.pause_event.clear()
+            self.set_status("Cancelling...", "orange")
 
-thumbnail_label = ttk.Label(thumbnail_frame, text="Thumbnail will appear here", 
-                           relief=tk.SUNKEN, background="white", anchor=tk.CENTER)
-thumbnail_label.pack(fill=tk.BOTH, expand=True)
+    # -------------------------------- misc ----------------------------------
+    def change_folder(self):
+        folder = filedialog.askdirectory(title="Select download folder", initialdir=self.download_dir)
+        if folder:
+            self.download_dir = folder
+            self.folder_label.configure(text=f"Save to: {os.path.basename(folder) or folder}")
+            self.set_status(f"Folder changed to {folder}", "green")
 
-# Thumbnail info label
-thumbnail_info = ttk.Label(thumbnail_frame, text="Thumbnail loads after fetching video info", 
-                          font=("Arial", 8), foreground="gray")
-thumbnail_info.pack(pady=(5,0))
+    def _on_close(self):
+        if self.is_downloading:
+            if not messagebox.askyesno("Quit", "A download is running. Stop it and quit?"):
+                return
+            self.downloader.cancel_event.set()
+            self.downloader.pause_event.clear()
+        self.destroy()
 
-# Footer
-footer_frame = ttk.Frame(main_frame)
-footer_frame.pack(side=tk.BOTTOM,fill=tk.X)
-ttk.Label(footer_frame,text="YouTube Downloader v3.0 - Playlist Selection & Pause/Resume",font=("Arial",8)).pack(side=tk.LEFT)
-ttk.Button(footer_frame,text="📂 Open Downloads",command=open_download_folder,width=15).pack(side=tk.RIGHT)
 
-style.configure("Accent.TButton", font=("Arial",12,"bold"), padding=10)
+# ------------------- Main -------------------------------------------------------------
+def main():
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("blue")
+    App().mainloop()
 
-root.bind('<Return>', lambda e: fetch_info_thread())
-ensure_dir()
-url_entry.focus_set()
-url_entry.select_range(0, tk.END)
-root.mainloop()
+
+if __name__ == "__main__":
+    main()
